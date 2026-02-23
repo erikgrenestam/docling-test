@@ -11,7 +11,7 @@ from abc import ABC
 from docling_core.types.io import DocumentStream
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from docling_core.transforms.chunker.hierarchical_chunker import ChunkingDocSerializer, ChunkingSerializerProvider
-from docling_core.transforms.serializer.base import BaseAnnotationSerializer, BaseDocSerializer, SerializationResult
+from docling_core.transforms.serializer.base import BaseAnnotationSerializer, BaseDocSerializer, BasePictureSerializer, SerializationResult
 from docling_core.transforms.serializer.common import create_ser_result
 from docling_core.transforms.serializer.markdown import MarkdownAnnotationSerializer, MarkdownPictureSerializer
 from docling_core.types.doc.document import DocItem, PictureItem, DoclingDocument
@@ -38,8 +38,26 @@ import base64
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
+from pathlib import Path
+
 logger = logging.getLogger("scripts")
 
+
+@dataclass
+class DoclingImageOnPage:
+    """Minimal image container for Docling-extracted pictures.
+
+    Stores only a filename reference (no raw bytes, embeddings, or descriptions).
+    The actual PNG file is saved to disk by the parser.
+    """
+
+    filename: str
+    figure_id: str
+    page_num: int  # 0-indexed
+    placeholder: str  # e.g. '<figure id="pictures_3"></figure>'
+    bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
+    title: str = ""
+    mime_type: str = "image/png"
 
 
 @dataclass
@@ -142,7 +160,7 @@ class Page:
     page_num: int
     offset: int
     text: str
-    images: list[ImageOnPage] = field(default_factory=list)
+    images: list[DoclingImageOnPage | ImageOnPage] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
 
 
@@ -161,7 +179,7 @@ class Chunk:
 
     page_num: int
     text: str
-    images: list[ImageOnPage] = field(default_factory=list)
+    images: list[DoclingImageOnPage | ImageOnPage] = field(default_factory=list)
 
 
 class Parser(ABC):
@@ -174,8 +192,12 @@ class Parser(ABC):
             yield  # pragma: no cover - this is necessary for mypy to type check
 
 
-class AnnotationPictureSerializer(MarkdownPictureSerializer):
-    """Picture serializer that emits classification, molecule, and description annotations."""
+class AnnotationPictureSerializer(BasePictureSerializer):
+    """Picture serializer that emits a figure placeholder with description as figcaption."""
+
+    def __init__(self, picture_map: dict[str, "DoclingImageOnPage"] | None = None):
+        super().__init__()
+        self.picture_map = picture_map or {}
 
     @override
     def serialize(
@@ -188,15 +210,12 @@ class AnnotationPictureSerializer(MarkdownPictureSerializer):
     ) -> SerializationResult:
         text_parts: list[str] = []
 
-        if item.meta is not None:
-            if item.meta.classification is not None:
-                main_pred = item.meta.classification.get_main_prediction()
-                if main_pred is not None:
-                    text_parts.append(f"Picture type: {main_pred.class_name}")
+        img = self.picture_map.get(item.self_ref)
+        has_description = item.meta and item.meta.description and item.meta.description.text
 
-            if item.meta.molecule is not None:
-                text_parts.append(f"SMILES: {item.meta.molecule.smi}")
-
+        if img is not None and has_description:
+            caption = f"<figcaption>{item.meta.description.text}</figcaption>"
+            text_parts.append(f'<figure id="{img.figure_id}">{caption}</figure>')
 
         text_res = "\n".join(text_parts)
         text_res = doc_serializer.post_process(text=text_res)
@@ -227,10 +246,13 @@ class NoImgAnnotationSerializer(MarkdownAnnotationSerializer):
 class ImgAnnotationSerializerProvider(ChunkingSerializerProvider):
     """Serializer provider that uses AnnotationPictureSerializer for richer image output."""
 
+    def __init__(self) -> None:
+        self.picture_map: dict[str, DoclingImageOnPage] = {}
+
     def get_serializer(self, doc: DoclingDocument) -> BaseDocSerializer:
         return ChunkingDocSerializer(
             doc=doc,
-            picture_serializer=AnnotationPictureSerializer(),
+            picture_serializer=AnnotationPictureSerializer(picture_map=self.picture_map),
             annotation_serializer=NoImgAnnotationSerializer(),
             table_serializer=MarkdownTableSerializer()
         )
@@ -250,15 +272,18 @@ class DoclingPdfParser(Parser):
         describe_pictures: bool = True,
         picture_description_prompt: str = "The image is related to the Danish economy. Describe the image in three sentences. Be concise and accurate.",
         num_threads: int = 4,
+        output_dir: str = "images_out",
     ):
+        self.output_dir = Path(output_dir)
         # Set up the tokenizer and chunker
         tokenizer = OpenAITokenizer(
             tokenizer=tiktoken.get_encoding("o200k_base"),
             max_tokens=128 * 1024,  # context window length required for OpenAI tokenizers
         )
+        self.serializer_provider = ImgAnnotationSerializerProvider()
         self.chunker = HybridChunker(
             tokenizer=tokenizer,
-            serializer_provider=ImgAnnotationSerializerProvider(),
+            serializer_provider=self.serializer_provider,
         )
 
         # Configure the PDF pipeline
@@ -266,6 +291,8 @@ class DoclingPdfParser(Parser):
         pipeline_options.do_ocr = False
         pipeline_options.do_table_structure = True
         pipeline_options.generate_parsed_pages = False
+        pipeline_options.images_scale = 2.0
+        pipeline_options.generate_picture_images = True
 
         # Enable picture descriptions using the Granite Vision model
         # This causes descriptions to be generated and inserted in-place
@@ -308,6 +335,56 @@ class DoclingPdfParser(Parser):
             }
         )
 
+    def _extract_and_save_pictures(
+        self, doc: DoclingDocument, pdf_name: str
+    ) -> dict[str, DoclingImageOnPage]:
+        """Extract all pictures from the document, save as PNGs, return a map of self_ref -> DoclingImageOnPage."""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        picture_map: dict[str, DoclingImageOnPage] = {}
+        pdf_stem = Path(pdf_name).stem
+
+        for item, _level in doc.iterate_items():
+            if not isinstance(item, PictureItem):
+                continue
+
+            image = item.get_image(doc)
+            if image is None:
+                continue
+
+            # Skip images where the smallest dimension is too small
+            min_dim = min(image.width, image.height)
+            if min_dim <= 180:
+                logger.debug("Skipping small picture (%dx%d)", image.width, image.height)
+                continue
+
+            page_no = item.prov[0].page_no if item.prov else 0  # 1-based from Docling
+            figure_id = f"{pdf_stem}_{uuid.uuid4().hex[:8]}"
+            filename = f"{figure_id}.png"
+            filepath = self.output_dir / filename
+            placeholder = f'<figure id="{figure_id}"></figure>'
+
+            # Get bounding box if available
+            bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
+            if item.prov:
+                b = item.prov[0].bbox
+                if b is not None:
+                    bbox = (b.l, b.t, b.r, b.b)
+
+            image.save(filepath, format="PNG")
+            logger.info("Saved picture %s to %s", figure_id, filepath)
+
+            picture_map[item.self_ref] = DoclingImageOnPage(
+                filename=filename,
+                figure_id=figure_id,
+                page_num=page_no,
+                placeholder=placeholder,
+                
+                bbox=bbox,
+                mime_type="image/png",
+            )
+
+        return picture_map
+
     async def parse(self, content: IO) -> AsyncGenerator[Page, None]:
         file_name = getattr(content, "name", "unknown_file")
         logger.info("Extracting text from '%s' using Docling PDF parser", file_name)
@@ -323,29 +400,42 @@ class DoclingPdfParser(Parser):
             result = self.doc_converter.convert(source)
             doc = result.document
 
-            # Prepend "Picture description: " label to pipeline-generated descriptions
-            for item, _level in doc.iterate_items():
-                if isinstance(item, PictureItem) and item.meta and item.meta.description:
-                    item.meta.description.text = f"Picture description: {item.meta.description.text}"
+            # Extract and save all pictures; populate the serializer's picture_map
+            # so that AnnotationPictureSerializer emits placeholders inline
+            picture_map = self._extract_and_save_pictures(doc, file_name)
+            self.serializer_provider.picture_map = picture_map
 
             chunk_iter = self.chunker.chunk(dl_doc=doc)
 
             offset = 0
             for chunk in chunk_iter:
                 # contextualize() returns the chunk text with surrounding
-                # headings/context prepended, preserving in-place figure
-                # descriptions and table markdown
+                # headings/context prepended, with figure placeholders
+                # embedded inline by the serializer
                 enriched_text = self.chunker.contextualize(chunk=chunk)
 
                 # Determine the page number from the first provenance item
                 # Docling uses 1-based page numbers; the app uses 0-based
                 page_num = 0
+                chunk_images: list[DoclingImageOnPage] = []
                 if chunk.meta and chunk.meta.doc_items:
                     first_item = chunk.meta.doc_items[0]
                     if first_item.prov and len(first_item.prov) > 0:
                         page_num = first_item.prov[0].page_no
 
-                yield Page(page_num=page_num, offset=offset, text=enriched_text)
+                    # Collect images referenced by doc_items in this chunk
+                    # Note: doc_items are deserialized as base DocItem, not
+                    # PictureItem, so we match by self_ref against the picture map.
+                    for doc_item in chunk.meta.doc_items:
+                        if doc_item.self_ref in picture_map:
+                            chunk_images.append(picture_map[doc_item.self_ref])
+
+                yield Page(
+                    page_num=page_num,
+                    offset=offset,
+                    text=enriched_text,
+                    images=chunk_images,
+                )
                 offset += len(enriched_text)
 
         except Exception as e:
