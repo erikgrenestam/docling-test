@@ -261,6 +261,8 @@ class DoclingPdfParser(Parser):
             serializer_provider=ImgAnnotationSerializerProvider(),
         )
 
+        self.tokenizer = tokenizer
+
         # Configure the PDF pipeline
         pipeline_options = PdfPipelineOptions()
         pipeline_options.do_ocr = False
@@ -331,12 +333,15 @@ class DoclingPdfParser(Parser):
             chunk_iter = self.chunker.chunk(dl_doc=doc)
 
             offset = 0
+            chunk_max_len = 0
             for chunk in chunk_iter:
                 # contextualize() returns the chunk text with surrounding
                 # headings/context prepended, preserving in-place figure
                 # descriptions and table markdown
                 enriched_text = self.chunker.contextualize(chunk=chunk)
-
+                n_tokens = len(self.tokenizer.tokenize(enriched_text))
+                if n_tokens > chunk_max_len:
+                    chunk_max_len = n_tokens
                 # Determine the page number from the first provenance item
                 # Docling uses 1-based page numbers; the app uses 0-based
                 page_num = 0
@@ -347,6 +352,10 @@ class DoclingPdfParser(Parser):
 
                 yield Page(page_num=page_num, offset=offset, text=enriched_text)
                 offset += len(enriched_text)
+                logger.debug(f"{i}\t{n_tokens}\t{repr(enriched_text[:100])}...")
+
+            logger.info(f"Longest chunk yielded: {chunk_max_len} tokens")
+            logger.info(f"Model max length: {self.tokenizer.model_max_length}")
 
         except Exception as e:
             logger.error("Error parsing PDF with Docling for file '%s': %s", file_name, e)
